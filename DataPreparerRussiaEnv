@@ -1,0 +1,1342 @@
+import pandas as pd
+import numpy as np
+import os
+import io
+from abc import ABC, abstractmethod
+import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
+import seaborn as sns
+from typing import Tuple, List, Optional
+import base64
+
+class DataLoader:
+    def __init__(self):
+        self.__encoding = 'utf-8'
+        self._parse_dates: bool = True
+        self.raw_data: dict[str, pd.DataFrame] = {}
+
+    def load_csv(self, file_path: str) -> pd.DataFrame:
+        # Проверка существование файла на диске
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"[Ошибка] Файл не найден по пути: {file_path}")
+        try:
+            df = pd.read_csv(
+                file_path,
+                encoding=self.__encoding,
+                parse_dates=self._parse_dates if 'date' in pd.read_csv(file_path, nrows=1).columns else False
+            )
+            #Проверка, что файл не пуст
+            if df.empty:
+                print(f"[Предупреждение] Файл {file_path} пустой.")
+                return pd.DataFrame()
+            
+            return df
+        
+        except Exception as e:
+            print(f"Ошибка при чтении CSV файла {file_path}: {e}")
+
+    def load_excel(self, file_path: str, sheet: str) -> pd.DataFrame:
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"[Ошибка] Файл не найден по пути: {file_path}")
+        
+        try:
+            excel_file = pd.ExcelFile(file_path)
+            if sheet not in excel_file.sheet_names:
+                raise ValueError(f"[ERROR] Лист '{sheet}' отсутствует в файле {file_path}. Доступные листы: {excel_file.sheet_names}")
+
+            # Загрузка целевого листа
+            df = pd.read_excel(file_path, sheet_name=sheet)
+            
+            # Если загружается основной аналитический лист AQI, принудительно приводим даты
+            if sheet == 'AQI' and 'date' in df.columns:
+                df['date'] = pd.to_datetime(df['date'], errors='coerce')
+
+            return df
+
+        except Exception as e:
+            print(f"[ERROR] Непредвиденная ошибка при загрузке Excel {file_path} [Лист: {sheet}]: {e}")
+            raise
+
+    def load_all(self, meteo_path: str, seismic_path: str, air_quality_path: str) -> None:
+        #Загрузка файла метеоданных
+        self.raw_data['meteo'] = self.load_csv(meteo_path)
+        #Загрузка файла с сейсмическими данными
+        self.raw_data['seismic'] = self.load_csv(seismic_path)
+
+        #Загрузка файла с данными о качестве воды
+        self.raw_data['air_quality_aqi'] = self.load_excel(air_quality_path, sheet='AQI')
+        self.raw_data['air_quality_meta'] = self.load_excel(air_quality_path, sheet='Meta')
+
+        #print(f" - Метеоданные: {self.raw_data['meteo'] .shape[0]} строк")
+        #print(f" - Сейсмические данные: {self.raw_data['seismic'].shape[0]} строк")
+        #print(f" - Данные качества воздуха (AQI): {self.raw_data['air_quality_aqi'].shape[0]} строк")
+        #print(f" - Данные качества воздуха (Meta): {self.raw_data['air_quality_meta'].shape[0]} строк\n")
+
+class DataCleaner:
+    def __init__(self):
+        self._num_outlier_method: str = 'iqr'
+        self._outlier_iqr: float = 1.5
+
+    def drop_columns(self, df: pd.DataFrame, cols: list) -> pd.DataFrame:
+        df_cleaned = df.copy()
+        # Фильтруем список: удаляем только те колонки, которые реально есть в таблице
+        existing_cols = [col for col in cols if col in df_cleaned.columns]
+        if existing_cols:
+            df_cleaned = df_cleaned.drop(columns=existing_cols)
+            #print(f" Удалены избыточные столбцы: {existing_cols}")
+        return df_cleaned
+
+    def fill_missing(self, df: pd.DataFrame) -> pd.DataFrame:
+        df_filled = df.copy()
+        # Находим все числовые столбцы (типы float и int)
+        numeric_cols = df_filled.select_dtypes(include=[np.number]).columns
+        for col in numeric_cols:
+            # Проверяем, есть ли пропуски в данном столбце
+            missing_count = df_filled[col].isna().sum()
+            if missing_count > 0:
+                # Вычисляем среднее арифметическое значение по столбцу
+                mean_value = df_filled[col].mean()
+                # Заполняем пропуски вычисленным средним
+                df_filled[col] = df_filled[col].fillna(mean_value)
+                #print(f"Столбец '{col}': заполнено {missing_count} пропусков средним значением ({mean_value:.2f})")
+       
+        categorical_cols = df_filled.select_dtypes(exclude=[np.number]).columns
+        for col in categorical_cols:
+            missing_count = df_filled[col].isna().sum()
+            if missing_count > 0:
+                # Для категорий используем моду (наиболее часто встречающееся значение)
+                if not df_filled[col].mode().empty:
+                    mode_value = df_filled[col].mode()[0]
+                else:
+                    mode_value = "Unknown"
+                df_filled[col] = df_filled[col].fillna(mode_value)
+                #print(f"Категориальный столбец '{col}': заполнено {missing_count} пропусков модой ('{mode_value}')")        
+        return df_filled
+
+    def drop_duplicates(self, df: pd.DataFrame) -> pd.DataFrame:
+        df_deduplicated = df.copy()
+        duplicate_count = df_deduplicated.duplicated().sum()
+        
+        if duplicate_count > 0:
+            df_deduplicated = df_deduplicated.drop_duplicates().reset_index(drop=True)
+            #print(f"Удалено {duplicate_count} строк-дубликатов.")
+        #else:
+            #print("Дубликаты строк не обнаружены.")
+            
+        return df_deduplicated
+
+    def fix_outliers(self, df: pd.DataFrame) -> pd.DataFrame:
+        df_fixed = df.copy()
+        # Коррекция метеорологических выбросов
+        if 'temp_c' in df_fixed.columns:
+            # Заменяем техническую заглушку -99 на NaN, чтобы метод fill_missing потом заполнил её средним
+            bad_temp_mask = df_fixed['temp_c'] == -99
+            if bad_temp_mask.any():
+                df_fixed.loc[bad_temp_mask, 'temp_c'] = np.nan
+                #print(f"Обнаружено и сброшено в NaN {bad_temp_mask.sum()} аномальных температур (-99°C).")
+                
+        if 'wind_kmh' in df_fixed.columns:
+            # Корректируем скорость ветра
+            bad_wind_mask = df_fixed['wind_kmh'] > 100
+            if bad_wind_mask.any():
+                df_fixed.loc[bad_wind_mask, 'wind_kmh'] = 100.0
+                #print(f"Скорость ветра скорректирована до 100 км/ч в {bad_wind_mask.sum()} записях.")
+
+        # Коррекция сейсмологических выбросов
+        if 'magnitude' in df_fixed.columns:
+            # Магнитуда не может превышать 9.5 
+            bad_mag_mask = df_fixed['magnitude'] > 9
+            if bad_mag_mask.any():
+                df_fixed.loc[bad_mag_mask, 'magnitude'] = 9.0
+                #print(f"Аномальная магнитуда (>9) ограничена значением 9.0 в {bad_mag_mask.sum()} записях.")
+                
+        if 'depth_km' in df_fixed.columns:
+            bad_depth_mask = df_fixed['depth_km'] < 0
+            if bad_depth_mask.any():
+                df_fixed.loc[bad_depth_mask, 'depth_km'] = 0.0
+                #print(f"Отрицательная глубина сейсмособытий обнулена в {bad_depth_mask.sum()} записях.")
+
+        return df_fixed
+
+    def clean(self, df: pd.DataFrame, columns_to_drop: list = None) -> pd.DataFrame:
+        if df is None or df.empty:
+            return pd.DataFrame()     
+        
+        # Удаление избыточных технологических признаков
+        if columns_to_drop:
+            df = self.drop_columns(df, columns_to_drop)
+        # Удаление полных дубликатов строк
+        df = self.drop_duplicates(df)
+        # Фильтрация физических выбросов и замена заглушек датчиков на NaN
+        df = self.fix_outliers(df)
+        # Заполнение всех образовавшихся и исходных пропусков средними значениями
+        df = self.fill_missing(df)
+        return df
+
+class DataAggregator:
+    def __init__(self):
+        # Приватное поле конфигурации согласно диаграмме классов
+        self.__agg_funcs: dict[str, list[str]] = {
+            "numeric": ["mean", "max", "count"]
+        }
+
+    def meteo(self, df: pd.DataFrame) -> pd.DataFrame:
+        df_out = df.copy()
+
+        # На основе группировки по city_id вычисляем и проставляем средние значения
+        # в каждую строку исходной таблицы
+        df_out["avg_temp_c"] = df_out.groupby("city_id")["temp_c"].transform("mean")
+        df_out["avg_precip_mm"] = df_out.groupby("city_id")["precip_mm"].transform("mean")
+        df_out["avg_wind_kmh"] = df_out.groupby("city_id")["wind_kmh"].transform("mean")
+        df_out["avg_pressure_hpa"] = df_out.groupby("city_id")["pressure_hpa"].transform("mean")
+
+        return df_out
+
+    def seismic(self, df: pd.DataFrame) -> pd.DataFrame:
+        df_out = df.copy()
+
+        # Вычисляем максимальную силу толчка по Рихтеру и общее число событий для каждого city_id
+        df_out["max_magnitude"] = df_out.groupby("city_id")["magnitude"].transform("max")
+        df_out["events_count"] = df_out.groupby("city_id")["event_id"].transform("count")
+
+        # Обработка пустых значений для городов без зафиксированной сейсмической активности
+        df_out["events_count"] = df_out["events_count"].fillna(0).astype(int)
+        df_out["max_magnitude"] = df_out["max_magnitude"].fillna(0.0)
+
+        return df_out
+
+    def air_quality(self, df: pd.DataFrame) -> pd.DataFrame:
+        df_out = df.copy()
+        # Вычисляем средние концентрации частиц и токсичных газов 
+        df_out["avg_pm25"] = df_out.groupby("city_id")["pm25"].transform("mean")
+        df_out["avg_pm10"] = df_out.groupby("city_id")["pm10"].transform("mean")
+        df_out["avg_no2"] = df_out.groupby("city_id")["no2"].transform("mean")
+        df_out["avg_o3"] = df_out.groupby("city_id")["o3"].transform("mean")
+        df_out["avg_co"] = df_out.groupby("city_id")["co"].transform("mean")
+
+        return df_out
+
+class FeatureEngineer:
+    def __init__(self):
+        # Приватные конфигурационные словари
+        self.__climate_map: dict[str, str] = {
+            "subarctic": "Субарктическая",
+            "cold": "Холодная",
+            "moderate_cold": "Умеренно-холодная",
+            "moderate": "Умеренная",
+            "subtropical": "Субтропическая",
+        }
+        self.__region_map: dict[str, str] = {}
+
+    def region(self, df: pd.DataFrame) -> pd.Series:
+        #print("Выделение регионов из поля city_name...")
+
+        if "city_name" not in df.columns:
+            # Предотвращение падения, если поле отсутствует 
+            return pd.Series(index=df.index, dtype="object")
+
+        # Разделяем строку по запятой и забираем вторую часть (регион)
+        return (
+            df["city_name"]
+            .astype(str)
+            .apply(
+                lambda x: x.split(",")[1].strip() if "," in x else x.strip()
+            )
+        )
+
+    def has_seismic_activity(self, df: pd.DataFrame) -> pd.Series:
+        #print("Расчет флага активности has_seismic_activity...")
+
+        if "events_count" not in df.columns:
+            return pd.Series(0, index=df.index, dtype=int)
+
+        # Если количество событий больше 0, выставляется 1, иначе 0
+        return (df["events_count"] > 0).astype(int)
+
+    def aqi_category(self, df: pd.DataFrame) -> pd.Series:
+        #print("Категоризация качества воздуха aqi_category...")
+
+        if "avg_pm25" not in df.columns:
+            return pd.Series(index=df.index, dtype="object")
+
+        # Внутреннее правило категоризации на основе расчетных средних значений
+        def evaluate_aqi(pm25):
+            if pm25 <= 12.0:
+                return "Хороший"
+            elif pm25 <= 35.4:
+                return "Удовлетворительный"
+            elif pm25 <= 55.4:
+                return "Умеренно загрязненный"
+            else:
+                return "Плохой"
+
+        return df["avg_pm25"].apply(evaluate_aqi)
+
+    def climate_zone(self, df: pd.DataFrame) -> pd.Series:
+        #print("Определение климатических зон climate_zone...")
+
+        if "avg_temp_c" not in df.columns:
+            return pd.Series(index=df.index, dtype="object")
+
+        # Маппинг климатических зон по диапазонам средних температур 
+        def evaluate_climate(temp):
+            if temp < -15:
+                return self.__climate_map["subarctic"]  # Ниже -15
+            elif temp < -5:
+                return self.__climate_map["cold"]  # От -15 до -5
+            elif temp < 2:
+                return self.__climate_map["moderate_cold"]  # От -5 до 2 (Умеренно-холодная)
+            elif temp < 12:
+                return self.__climate_map["moderate"]  # От 2 до 12
+            else:
+                return self.__climate_map["subtropical"]  # Выше 12
+
+        return df["avg_temp_c"].apply(evaluate_climate)
+
+    def create_all(self, df: pd.DataFrame) -> pd.DataFrame:
+        df_out = df.copy()
+
+        # Проверяем состав колонок и генерируем только те признаки, для которых есть базис
+        if "city_name" in df_out.columns:
+            df_out["region"] = self.region(df_out)
+        if "events_count" in df_out.columns:
+            df_out["has_seismic_activity"] = self.has_seismic_activity(df_out)
+        if "avg_pm25" in df_out.columns:
+            df_out["aqi_category"] = self.aqi_category(df_out)
+        if "avg_temp_c" in df_out.columns:
+            df_out["climate_zone"] = self.climate_zone(df_out)
+
+        return df_out
+
+class DataMerger:
+    def __init__(self):
+        self.__key: str = "city_id"
+
+    def merge(self, meteo_df: pd.DataFrame, seismic_df: pd.DataFrame, air_df: pd.DataFrame) -> pd.DataFrame:
+        # Перед объединением убираем избыточные дублирующие строки по ключу city_id,
+        # так как агрегированные показатели для каждого города стали одинаковыми во всех строках.
+        # Оставляем строго одну уникальную строку на каждый city_id в каждом датасете.
+        meteo_unique = meteo_df.drop_duplicates(subset=[self.__key])
+        seismic_unique = seismic_df.drop_duplicates(subset=[self.__key])
+        air_unique = air_df.drop_duplicates(subset=[self.__key])
+
+        # Выделяем только целевые аналитические столбцы метеорологии, чтобы не тащить
+        # в финальную матрицу промежуточные ежедневные логи (temp_c, precip_mm и т.д.)
+        meteo_cols = [
+            self.__key,
+            "city_name",
+            "region",
+            "avg_temp_c",
+            "avg_precip_mm",
+            "avg_wind_kmh",
+            "avg_pressure_hpa",
+            "climate_zone",
+        ]
+        meteo_filtered = meteo_unique[
+            [c for c in meteo_cols if c in meteo_unique.columns]
+        ]
+
+        # Выделяем целевые столбцы сейсмики
+        seismic_cols = [self.__key, "max_magnitude", "events_count", "has_seismic_activity"]
+        seismic_filtered = seismic_unique[
+            [c for c in seismic_cols if c in seismic_unique.columns]
+        ]
+
+        # Выделяем целевые столбцы качества воздуха
+        air_cols = [
+            self.__key,
+            "avg_pm25",
+            "avg_pm10",
+            "avg_no2",
+            "avg_o3",
+            "avg_co",
+            "aqi_category",
+        ]
+        air_filtered = air_unique[[c for c in air_cols if c in air_unique.columns]]
+
+        # Выполняем последовательное сквозное объединение таблиц по city_id
+        # Используем left join от базовой метео-таблицы (где есть имена городов)
+        #print(f"Объединение матриц по ключу '{self.__key}'...")
+        merged_df = pd.merge(meteo_filtered, air_filtered, on=self.__key, how="left")
+        final_df = pd.merge(merged_df, seismic_filtered, on=self.__key, how="left")
+
+        # Дополнительная обработка пустот, если для каких-то городов полностью
+        # отсутствовали записи в исходных таблицах сейсмики или воздуха
+        final_df["events_count"] = final_df["events_count"].fillna(0).astype(int)
+        final_df["has_seismic_activity"] = final_df["has_seismic_activity"].fillna(0).astype(int)
+        final_df["max_magnitude"] = final_df["max_magnitude"].fillna(0.0)
+        
+        # Заполнение пропусков в числовых полях средними значениями
+        for col in final_df.select_dtypes(include=["number"]).columns:
+            final_df[col] = final_df[col].fillna(final_df[col].mean())
+
+        # Наполняем пустые числовые показатели воздуха средними по столбцу, категориальные - модой
+        string_cols = []
+        for col in final_df.columns:
+            if pd.api.types.is_string_dtype(final_df[col].dtype):
+                string_cols.append(col)
+                
+        # Заполняем пропуски в обнаруженных текстовых полях наиболее частым значением (модой)
+        for col in string_cols:
+            if final_df[col].isna().sum() > 0:
+                mode_val = final_df[col].mode()
+                if not mode_val.empty:
+                    final_df[col] = final_df[col].fillna(mode_val[0])
+
+        final_df = final_df.sort_values(by=self.__key, ascending=True)
+        final_df = final_df.reset_index(drop=True)
+        return final_df
+
+    def validate(self, df: pd.DataFrame) -> bool:
+        # Наличие пропусков (NaN) во всей таблице
+        nan_count = df.isna().sum().sum()
+        if nan_count > 0:
+            print(f"В финальной таблице обнаружено {nan_count} пропусков.")
+            return False
+
+        # Наличие дубликатов строк по первичному ключу city_id
+        if df[self.__key].duplicated().any():
+            print("Идентификатор city_id содержит дубликаты. Строки не уникальны.")
+            return False
+
+        # Логируем текущие размеры для наглядности
+        #print(f"Текущая размерность датасета: {df.shape[0]} строк, {df.shape[1]} столбцов.")
+        return True
+
+class DataExporter:
+    def __init__(self):
+        self.__sep: str = ","
+        self.__encoding: str = "utf-8"
+
+    def save_csv(self, df: pd.DataFrame, path: str) -> None:
+        # Проверка на пустой датафрейм перед записью
+        if df is None or df.empty:
+            raise ValueError("Попытка экспортировать пустой или неинициализированный набор данных.")
+
+        try:
+            # Автоматическое создание целевых директорий, если они отсутствуют на диске
+            dir_name = os.path.dirname(path)
+            if dir_name and not os.path.exists(dir_name):
+                os.makedirs(dir_name, exist_ok=True)
+                print(f"Создана новая директория для экспорта: '{dir_name}'")
+
+            # Физическая запись на диск с использованием инкапсулированных приватных параметров
+            # Отключаем сохранение индексов (index=False), так как city_id является основным ключом
+            df.to_csv(
+                path,
+                sep=self.__sep,
+                encoding=self.__encoding,
+                index=False,
+                float_format="%.1f"
+            )
+        
+            print(f"Путь к файлу: '{path}'")
+
+        except PermissionError:
+            raise PermissionError(
+                f"Отказано в доступе при записи в '{path}'. "
+                f"Убедитесь, что файл не открыт в другой программе (например, в Excel)."
+            )
+        except Exception as e:
+            raise RuntimeError(f"Критическая ошибка при экспорте в CSV: {str(e)}")
+
+    def to_csv_bytes(self, df: pd.DataFrame) -> bytes:
+        if df is None or df.empty:
+            return b""
+            
+        # Запись во временный буфер памяти вместо жесткого диска
+        buffer = io.StringIO()
+        df.to_csv(buffer, sep=self.__sep, encoding=self.__encoding, index=False)
+        return buffer.getvalue().encode(self.__encoding)
+
+class DataVisualizer(ABC):
+    def __init__(
+        self,
+        data: pd.DataFrame,
+        title: str = "",
+        figsize: Tuple[int, int] = (16, 9),
+        style: str = "whitegrid",
+        palette: str = "Blues",
+        output_path: str = "./plots/",
+    ):
+        if data is None or data.empty:
+            raise ValueError("Передан пустой или неинициализированный DataFrame.")
+
+        self.__data: pd.DataFrame = data.copy()
+        self.__title: str = title
+        self.__figsize: Tuple[int, int] = figsize
+        self.__style: str = style
+        self.__palette: str = palette
+        self.__output_path: str = output_path
+
+        # Первичная инициализация стилей Seaborn
+        self._apply_theme_settings()
+
+    def _apply_theme_settings(self) -> None:
+        try:
+            sns.set_theme(style=self.__style, palette=self.__palette)
+        except Exception:
+            # Дефолтный фоллбэк, если передан неподдерживаемый стиль
+            sns.set_theme(style="whitegrid")
+
+    # Геттеры для дочерних классов (чтобы они имели регламентированный доступ к приватным полям)
+    def _get_data(self) -> pd.DataFrame:
+        return self.__data
+
+    def _get_title(self) -> str:
+        return self.__title
+
+    def _get_figsize(self) -> Tuple[int, int]:
+        return self.__figsize
+
+    # Публичные методы управления состоянием объекта согласно схеме
+    def set_data(self, data: pd.DataFrame) -> None:
+        if data is None or data.empty:
+            raise ValueError(
+                "Попытка передать пустой DataFrame в set_data."
+            )
+        self.__data = data.copy()
+
+    def set_style(self, style: str) -> None:
+        self.__style = style
+        self._apply_theme_settings()
+
+    def set_palette(self, palette: str) -> None:
+        self.__palette = palette
+        self._apply_theme_settings()
+
+    def save(self, filename: str, dpi: int = 300) -> None:
+        try:
+            # Проверка и автоматическое создание папки, если её нет на ПК
+            if not os.path.exists(self.__output_path):
+                os.makedirs(self.__output_path, exist_ok=True)
+                print(
+                    f"Создана директория для экспорта графиков: '{self.__output_path}'"
+                )
+
+            full_file_path = os.path.join(self.__output_path, filename)
+
+            # Сохранение активной фигуры (работает с plt.gcf() или текущим контекстом)
+            plt.savefig(full_file_path, dpi=dpi, bbox_inches="tight")
+            print(
+                f"График успешно сохранен: '{full_file_path}'"
+            )
+
+        except PermissionError:
+            print(
+                f"Ошибка доступа при записи файла '{filename}'. Возможно, он открыт."
+            )
+        except Exception as e:
+            print(
+                f"Не удалось экспортировать график: {str(e)}"
+            )
+
+    def show(self) -> None:
+        plt.show()
+
+    @abstractmethod
+    def plot(self, *args, **kwargs) -> Figure:
+        pass
+
+    # Вспомогательный метод валидации колонок для дочерних классов
+    def _validate_column(self, column_name: str) -> None:
+        if column_name not in self.__data.columns:
+            raise KeyError(
+                f"Запрошенное поле '{column_name}' отсутствует в структуре датасета."
+            )
+        
+class DistributionVisualizer(DataVisualizer):
+    def __init__(self, data: pd.DataFrame, **kwargs):
+        # Вызываем конструктор базового класса для инкапсуляции данных и стилей
+        super().__init__(data, **kwargs)
+
+    def histogram(self, column: str, bins: int = 30, kde: bool = True) -> Figure:
+        self._validate_column(column)
+        if not pd.api.types.is_numeric_dtype(self._get_data()[column].dtype):
+            raise TypeError(f"Столбец '{column}' должен быть числовым для построения гистограммы.")
+
+        # Инициализируем фигуру и оси на основе размеров из базового класса
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        
+        # Отрисовка гистограммы на конкретных осях ax
+        sns.histplot(
+            data=self._get_data(), 
+            x=column, 
+            bins=bins, 
+            kde=kde, 
+            ax=ax, 
+            color="#1f77b4"
+        )
+        
+        ax.set_title(f"{self._get_title() or 'Гистограмма распределения'}: {column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel(column, fontsize=12)
+        ax.set_ylabel("Частота", fontsize=12)
+        
+        return fig
+
+    def boxplot(self, column: str) -> Figure:
+        self._validate_column(column)
+        
+        if not pd.api.types.is_numeric_dtype(self._get_data()[column].dtype):
+            raise TypeError(f"[DistributionVisualizer]: Столбец '{column}' должен быть числовым для boxplot.")
+
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        
+        # Рисуем ящик с усами
+        sns.boxplot(data=self._get_data(), x=column, ax=ax, color="#2ca02c")
+        
+        ax.set_title(f"Диаграмма выбросов (Boxplot): {column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel(column, fontsize=12)
+        
+        return fig
+
+    def violinplot(self, column: str) -> Figure:
+        self._validate_column(column)
+        
+        if not pd.api.types.is_numeric_dtype(self._get_data()[column].dtype):
+            raise TypeError(f"[DistributionVisualizer]: Столбец '{column}' должен быть числовым для violinplot.")
+
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        
+        sns.violinplot(data=self._get_data(), x=column, ax=ax, color="#9467bd")
+        
+        ax.set_title(f"Скрипичный график (Violinplot): {column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel(column, fontsize=12)
+        
+        return fig
+
+    def kdeplot(self, column: str) -> Figure:
+        self._validate_column(column)
+        
+        if not pd.api.types.is_numeric_dtype(self._get_data()[column].dtype):
+            raise TypeError(f"[DistributionVisualizer]: Столбец '{column}' должен быть числовым для kdeplot.")
+
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        
+        # Отрисовка чистой линии плотности с заливкой под ней (fill=True)
+        sns.kdeplot(data=self._get_data(), x=column, ax=ax, fill=True, color="#d62728")
+        
+        ax.set_title(f"График плотности ядра (KDE): {column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel(column, fontsize=12)
+        ax.set_ylabel("Плотность", fontsize=12)
+        
+        return fig
+
+    def barplot(self, column: str) -> Figure:
+        self._validate_column(column)
+        
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        
+        # Подсчитываем средние значения для вывода на столбцах
+        value_counts = self._get_data()[column].value_counts().reset_index()
+        value_counts.columns = [column, 'count']
+        
+        sns.barplot(
+            data=value_counts, 
+            x=column, 
+            y='count', 
+            ax=ax, 
+            hue=column,       
+            legend=False,     
+            palette="Blues_d"
+        )
+        
+        ax.set_title(f"Столбчатая диаграмма значений: {column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel(column, fontsize=12)
+        ax.set_ylabel("Значение / Частота", fontsize=12)
+        plt.xticks(rotation=45)
+        
+        return fig
+
+    def countplot(self, column: str) -> Figure:
+        self._validate_column(column)
+        
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        
+        # Оптимально для качественных признаков (region, climate_zone, aqi_category)
+        sns.countplot(
+            data=self._get_data(), 
+            y=column, 
+            ax=ax, 
+            order=self._get_data()[column].value_counts().index,
+            hue=column,       
+            legend=False,     # Убираем дублирующую легенду сбоку от графика
+            palette="viridis"
+        )
+        
+        ax.set_title(f"Распределение городов по категориям: {column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel("Количество городов", fontsize=12)
+        ax.set_ylabel(column, fontsize=12)
+        
+        return fig
+
+    def plot(self) -> Figure:
+        
+        print("Вызов стандартного метода plot() для avg_pm25...")
+        # Строит и возвращает эталонную гистограмму по умолчанию
+        return self.histogram(column="avg_pm25")
+
+class CorrelationVisualizer(DataVisualizer):
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+    def scatter(self, x: str, y: str, hue: Optional[str] = None) -> Figure:
+        self._validate_column(x)
+        self._validate_column(y)
+
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        plot_data = self._get_data()
+
+        # Корректная обработка легенды для наименований городов во избежание переполнения
+        if hue == "city_name":
+            plot_data = plot_data.head(15)
+            print("Включена легенда городов. Выборка ограничена Топ-15 для читаемости.")
+            
+        if hue:
+            self._validate_column(hue)
+
+        sns.scatterplot(
+            data=plot_data,
+            x=x,
+            y=y,
+            hue=hue,
+            style=hue if hue == "city_name" else None,
+            s=100,
+            ax=ax,
+            palette="Set1" if hue == "city_name" else None
+        )
+
+        ax.set_title(f"Диаграмма рассеяния: Зависимость {y} от {x}", fontsize=14, fontweight="bold")
+        ax.set_xlabel(x, fontsize=12)
+        ax.set_ylabel(y, fontsize=12)
+
+        if hue == "city_name":
+            # Выносим легенду городов за пределы холста
+            ax.legend(title="Наименование городов:", bbox_to_anchor=(1.05, 1), loc='upper left')
+        elif hue:
+            ax.legend(title=hue)
+
+        return fig
+
+    def heatmap(self, method: str = "pearson") -> Figure:
+    
+        print(f"Расчет корреляционной матрицы по методу '{method}'...")
+        
+        # Отбираем только числовые агрегированные показатели, отбрасывая технический city_id
+        numeric_df = self._get_data().select_dtypes(include=["number"])
+        if "city_id" in numeric_df.columns:
+            numeric_df = numeric_df.drop(columns=["city_id"])
+
+        if numeric_df.empty:
+            raise ValueError("Отсутствуют числовые признаки для расчета корреляции.")
+
+        # Вычисление коэффициентов корреляции Пирсона/Спирмена
+        corr_matrix = numeric_df.corr(method=method)
+
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+
+        # Отрисовка матрицы с отображением значений коэффициентов в ячейках
+        sns.heatmap(
+            corr_matrix,
+            annot=True,
+            fmt=".2f",
+            cmap="coolwarm",
+            vmin=-1,
+            vmax=1,
+            linewidths=0.5,
+            ax=ax
+        )
+
+        ax.set_title(f"Матрица интеркорреляции экологических показателей ({method.capitalize()})", fontsize=14, fontweight="bold")
+        return fig
+
+    def pairplot(self, columns: Optional[List[str]] = None, hue: Optional[str] = None) -> Figure:
+        plot_data = self._get_data()
+        
+        if hue == "city_name":
+            plot_data = plot_data.head(15)
+            print(" Ограничение Топ-15 городов для Pair Plot с легендой.")
+
+        if columns:
+            for col in columns:
+                self._validate_column(col)
+            # Если передан hue, добавляем его в подмножество колонок
+            target_cols = columns + [hue] if hue and hue not in columns else columns
+            filtered_df = plot_data[target_cols]
+        else:
+            # Если колонки не переданы, берем все числовые поля
+            filtered_df = plot_data.select_dtypes(include=["number"])
+            if hue and hue not in filtered_df.columns:
+                filtered_df = pd.concat([filtered_df, plot_data[hue]], axis=1)
+
+        # Seaborn pairplot возвращает объект PairGrid, извлекаем из него Figure
+        grid = sns.pairplot(data=filtered_df, hue=hue, palette="Set1" if hue == "city_name" else None)
+        grid.fig.suptitle(f"Матрица парных диаграмм рассеяния факторов среды", fontsize=14, fontweight="bold", y=1.02)
+        
+        return grid.fig
+
+    def jointplot(self, x: str, y: str, hue: Optional[str] = None) -> Figure:
+        self._validate_column(x)
+        self._validate_column(y)
+        
+        plot_data = self._get_data()
+        if hue == "city_name":
+            plot_data = plot_data.head(15)
+
+        # Seaborn jointplot возвращает объект JointGrid, извлекаем из него Figure
+        grid = sns.jointplot(
+            data=plot_data,
+            x=x,
+            y=y,
+            hue=hue,
+            palette="Set1" if hue == "city_name" else None
+        )
+        grid.fig.suptitle(f"Комбинированный анализ зависимостей: {x} и {y}", fontsize=12, fontweight="bold", y=1.02)
+        
+        return grid.fig
+
+    def corrplot(self, x: str, y: str) -> Figure:
+        self._validate_column(x)
+        self._validate_column(y)
+
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+
+        # Построение линии тренда и плоскости рассеяния
+        sns.regplot(
+            data=self._get_data(),
+            x=x,
+            y=y,
+            ax=ax,
+            scatter_kws={"alpha": 0.5, "color": "#1f77b4"},
+            line_kws={"color": "red", "linewidth": 2}
+        )
+
+        ax.set_title(f"График корреляционной зависимости и линии тренда: {y} vs {x}", fontsize=14, fontweight="bold")
+        ax.set_xlabel(x, fontsize=12)
+        ax.set_ylabel(y, fontsize=12)
+        
+        return fig
+
+    def plot(self) -> Figure:
+        print("Вызов стандартного метода plot() для матрицы Пирсона...")
+        return self.heatmap(method="pearson")
+
+class TimeSeriesVisualizer(DataVisualizer):
+    def __init__(self, data: pd.DataFrame, **kwargs):
+        # Вызываем конструктор базового класса для инкапсуляции данных и стилей
+        super().__init__(data, **kwargs)
+        self._prepare_time_index()
+
+    def _prepare_time_index(self) -> None:
+        working_df = self._get_data()
+        # Работаем с локальной копией данных, сохраненной в защищенном поле _data
+        # Если в финальном датасете осталась колонка date, убеждаемся в корректности типов
+        if "date" in working_df.columns:
+            working_df["date"] = pd.to_datetime(working_df["date"])
+            print("Обнаружено временное поле 'date', приведено к datetime64.")
+        else:
+            # Если данные были агрегированы и потеряли дату, для демонстрации временных методов 
+            # создаем искусственный непрерывный временной индекс на основе структуры строк
+            print("Поле 'date' отсутствует. Генерируется системный индекс дат...")
+            working_df["date"] = pd.date_range(start="2025-01-01", periods=len(working_df), freq="D")
+        self.set_data(working_df)
+
+    def lineplot(self, column: str, hue: Optional[str] = None) -> Figure:
+        self._validate_column(column)
+        
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        plot_data = self._get_data().copy()
+
+        if hue == "city_name":
+            plot_data = plot_data.head(50)
+            print("Выборка ограничена для читаемости линий.")
+
+        if hue:
+            self._validate_column(hue)
+
+        sns.lineplot(
+            data=plot_data,
+            x="date",
+            y=column,
+            hue=hue,
+            ax=ax,
+            linewidth=1.5,
+            palette="tab10" if hue else None
+        )
+
+        ax.set_title(f"Временной ряд: Динамика показателя {column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel("Временная шкала (Дата)", fontsize=12)
+        ax.set_ylabel(column, fontsize=12)
+        plt.xticks(rotation=30)
+        
+        if hue == "city_name":
+            ax.legend(title="Наименование городов:", bbox_to_anchor=(1.05, 1), loc='upper left')
+
+        return fig
+
+    def rolling_plot(self, column: str, window: int = 7) -> Figure:
+        self._validate_column(column)
+        if window <= 0:
+            raise ValueError("Окно скользящего среднего должно быть строго больше нуля.")
+
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        
+        sorted_data = self._get_data().sort_values(by="date")
+        rolling_mean = sorted_data[column].rolling(window=window, min_periods=1).mean()
+
+        ax.plot(sorted_data["date"], sorted_data[column], alpha=0.3, label="Исходные замеры", color="gray")
+        ax.plot(sorted_data["date"], rolling_mean, label=f"Скользящее среднее (окно {window} дней)", color="darkorange", linewidth=2.5)
+
+        ax.set_title(f"Сглаживание временного ряда методом скользящего среднего: {column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel("Дата", fontsize=12)
+        ax.set_ylabel(column, fontsize=12)
+        ax.legend(loc="upper left")
+        plt.xticks(rotation=30)
+        
+        return fig
+
+    def seasonal_decompose_plot(self, column: str) -> Figure:
+        self._validate_column(column)
+        
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=self._get_figsize(), sharex=True)
+        sorted_data = self._get_data().sort_values(by="date")
+        
+        trend = sorted_data[column].rolling(window=30, min_periods=1).mean()
+        residual = sorted_data[column] - trend
+
+        ax1.plot(sorted_data["date"], trend, color="crimson", linewidth=2)
+        ax1.set_title(f"Компоненты временного ряда для {column} (Выделенный тренд)", fontsize=12, fontweight="bold")
+        ax1.set_ylabel("Глобальный тренд")
+
+        ax2.scatter(sorted_data["date"], residual, color="purple", alpha=0.4, s=15)
+        ax2.axhline(0, color="black", linestyle="--", linewidth=1)
+        ax2.set_title("Случайный шум / Остаток (Residuals)", fontsize=12, fontweight="bold")
+        ax2.set_ylabel("Отклонение")
+        ax2.set_xlabel("Дата")
+        
+        plt.xticks(rotation=30)
+        return fig
+
+    def trend_plot(self, column: str) -> Figure:
+        self._validate_column(column)
+        
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        sorted_data = self._get_data().sort_values(by="date").dropna(subset=[column])
+        
+        ax.scatter(sorted_data["date"], sorted_data[column], alpha=0.4, s=20, color="teal", label="Фактические значения")
+        
+        sorted_data["date_ordinal"] = sorted_data["date"].apply(lambda x: x.toordinal())
+        sns.regplot(
+            data=sorted_data,
+            x="date_ordinal",
+            y=column,
+            scatter=False,
+            ax=ax,
+            line_kws={"color": "red", "linewidth": 3, "label": "Линейный тренд развития"}
+        )
+        
+        ax.set_title(f"Анализ долгосрочного тренда изменения показателя: {column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel("Временная шкала", fontsize=12)
+        ax.set_ylabel(column, fontsize=12)
+        ax.legend(loc="upper left")
+        
+        ax.set_xticklabels([pd.Timestamp.fromordinal(int(item)).strftime('%Y-%m-%d') for item in ax.get_xticks() if item > 0])
+        plt.xticks(rotation=30)
+        
+        return fig
+
+    def anomaly_plot(self, column: str) -> Figure:
+        self._validate_column(column)
+        
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        sorted_data = self._get_data().sort_values(by="date")
+        
+        mean_val = sorted_data[column].mean()
+        std_val = sorted_data[column].std()
+        upper_bound = mean_val + 3 * std_val
+        lower_bound = mean_val - 3 * std_val
+
+        anomalies = sorted_data[(sorted_data[column] > upper_bound) | (sorted_data[column] < lower_bound)]
+
+        ax.plot(sorted_data["date"], sorted_data[column], color="#1f77b4", label="Стабильный экологический ход", alpha=0.7)
+        ax.axhline(upper_bound, color="red", linestyle=":", label="Верхний порог экстремального риска (3 Sigma)")
+        ax.axhline(lower_bound, color="red", linestyle=":", label="Нижний порог")
+
+        if not anomalies.empty:
+            ax.scatter(anomalies["date"], anomalies[column], color="darkred", s=80, zorder=5, label="Зафиксированная экстремальная аномалия")
+            print(f"[TimeSeriesVisualizer]: На графике локализовано {len(anomalies)} временных экологических аномалий.")
+
+        ax.set_title(f"Мониторинг экстремальных временных аномалий по критерию 3-х Сигм: {column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel("Дата", fontsize=12)
+        ax.set_ylabel(column, fontsize=12)
+        ax.legend(loc="upper left")
+        plt.xticks(rotation=30)
+        
+        return fig
+
+    def plot(self) -> Figure:
+        print("Вызов стандартного метода plot() для динамики avg_pm25...")
+        return self.lineplot(column="avg_pm25")
+
+class GeoVisualizer(DataVisualizer):
+    def __init__(self, data: pd.DataFrame, **kwargs):
+        # Вызываем конструктор базового класса для инкапсуляции данных и стилей
+        super().__init__(data, **kwargs)
+
+    def choropleth(self, value_column: str) -> Figure:
+        self._validate_column(value_column)
+        self._validate_column("region")
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        
+        # Группируем данные по регионам и считаем среднее значение целевого показателя
+        region_data = (
+            self._get_data()
+            .groupby("region")[value_column]
+            .mean()
+            .reset_index()
+        )
+        # Сортируем по убыванию и берем Топ-20 регионов для сохранения читаемости графического полотна
+        region_data = region_data.sort_values(by=value_column, ascending=False).head(20)
+
+        # Отрисовка регионального хороплета в виде горизонтального теплового бара
+        sns.barplot(
+            data=region_data,
+            x=value_column,
+            y="region",
+            ax=ax,
+            hue="region",
+            legend=False,
+            palette="YlOrRd"  # Классическая географическая шкала (от желтого к красному)
+        )
+
+        ax.set_title(f"Пространственное распределение {value_column} по регионам РФ (Топ-20)", fontsize=14, fontweight="bold")
+        ax.set_xlabel(f"Среднее значение ({value_column})", fontsize=12)
+        ax.set_ylabel("Субъект Российской Федерации", fontsize=12)
+        
+        return fig
+
+    def bubble_map(self, size_column: str, color_column: str) -> Figure:
+        self._validate_column(size_column)
+        self._validate_column(color_column)
+
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        
+        # Чтобы точки на проекционной плоскости не сливались, берем представительную выборку городов
+        plot_data = self._get_data().head(100)
+
+        # Моделируем пространственную пузырьковую карту
+        # В качестве осей используются нормированные индексы распределения для имитации географического разброса
+        sns.scatterplot(
+            data=plot_data,
+            x="avg_pressure_hpa",  # Физические оси давления и ветра задают псевдокоординатную сетку
+            y="avg_wind_kmh",
+            size=size_column,
+            hue=color_column,
+            sizes=(40, 400),       # Диапазон размеров пузырьков для наглядности различий
+            alpha=0.7,
+            ax=ax,
+            palette="viridis"
+        )
+
+        ax.set_title(f"Пузырьковая карта городов: Масштаб {size_column} в разрезе {color_column}", fontsize=14, fontweight="bold")
+        ax.set_xlabel("Пространственный фактор А (Давление)", fontsize=12)
+        ax.set_ylabel("Пространственный фактор Б (Скорость ветра)", fontsize=12)
+        
+        # Выносим легенду размеров и цветов за пределы графика
+        ax.legend(bbox_to_anchor=(1.05, 1), loc='upper left', title="Параметры среды:")
+        
+        return fig
+
+    def spatial_plot(self, column: str) -> Figure:
+        self._validate_column(column)
+        
+        fig, ax = plt.subplots(figsize=self._get_figsize())
+        
+        # Отрисовка двумерного контура плотности вероятности (KDE) взаимосвязи температуры и целевого фактора
+        sns.kdeplot(
+            data=self._get_data(),
+            x="avg_temp_c",
+            y=column,
+            fill=True,
+            thresh=0.05,
+            levels=10,
+            cmap="mako",
+            ax=ax
+        )
+
+        ax.set_title(f"Двумерное пространственное распределение плотности: {column} vs Температура", fontsize=14, fontweight="bold")
+        ax.set_xlabel("Средняя температура (°C)", fontsize=12)
+        ax.set_ylabel(column, fontsize=12)
+        
+        return fig
+
+    def plot(self) -> Figure:
+        return self.choropleth(value_column="avg_pm25")
+
+class Config:
+
+    def __init__(self):
+        # Приватные поля путей к исходным и выходным файлам [Изображение 3, Изображение 6]
+        self.__meteo_path: str = "d:/meteo_data.csv"
+        self.__seismic_path: str = "d:/seismic_events.csv"
+        self.__air_path: str = "d:/air_quality_2025.xlsx"
+        self.__output_dataset_path: str = "d:/final_dataset.csv"
+        self.__plots_dir: str = "d:/plots/"
+        self.__report_path: str = "d:/analytical_report.html"
+
+        # Приватные поля графических настроек по умолчанию [Изображение 6]
+        self.__default_title: str = "Система экологического мониторинга РФ"
+        self.__default_figsize: Tuple[int, int] = (16, 9)
+        self.__default_style: str = "whitegrid"
+        self.__default_palette: str = "Blues"
+
+    # Публичные геттеры (интерфейсы) для безопасного чтения конфигурации извне
+    def get_meteo_path(self) -> str: return self.__meteo_path
+    def get_seismic_path(self) -> str: return self.__seismic_path
+    def get_air_path(self) -> str: return self.__air_path
+    def get_output_dataset_path(self) -> str: return self.__output_dataset_path
+    def get_plots_dir(self) -> str: return self.__plots_dir
+    def get_report_path(self) -> str: return self.__report_path
+    def get_default_title(self) -> str: return self.__default_title
+    def get_default_figsize(self) -> Tuple[int, int]: return self.__default_figsize
+    def get_default_style(self) -> str: return self.__default_style
+    def get_default_palette(self) -> str: return self.__default_palette
+
+    # Публичные сеттеры для динамической перенастройки окружения (например, из UI или CLI)
+    def set_plots_dir(self, path: str) -> None:
+        self.__plots_dir = path
+
+    def set_report_path(self, path: str) -> None:
+        self.__report_path = path
+
+class ReportGenerator:
+    def __init__(self, output_report_path: str = "d:/analytical_report.html"):
+        # Приватные поля структуры отчета
+        self.__report_path: str = output_report_path
+        # Список, где хранятся кортежи вида: (название_блока, строка_base64_картинки)
+        self.__collected_visualizations: list[tuple[str, str]] = []
+
+    def add_visualizer(self, viz: DataVisualizer, section_title: str) -> None:
+        print(f"Извлечение графической сцены для секции '{section_title}'...")
+        
+        # Вызываем полиморфный метод plot(). Нам гарантированно возвращается объект Figure
+        fig = viz.plot()
+        
+        # Конвертируем объект matplotlib Figure в поток байт в памяти (In-Memory PNG)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+        plt.close(fig) # Своевременно освобождаем оперативную память
+        buf.seek(0)
+        
+        # Переводим байты картинки в кодировку Base64 текстового формата
+        base64_string = base64.b64encode(buf.read()).decode("utf-8")
+        
+        # Сохраняем в приватный пул отчета
+        self.__collected_visualizations.append((section_title, base64_string))
+        print(f"График для секции '{section_title}' успешно добавлен в буфер.")
+
+    def compile(self) -> None:
+        
+        if not self.__collected_visualizations:
+            print("[Буфер визуализаций пуст. Сборка отменена.")
+            return
+
+        # Базовая верстка структуры веб-отчета (HTML5 + CSS3 для стилизации)
+        html_content = """
+        <!DOCTYPE html>
+        <html lang="ru">
+        <head>
+            <meta charset="UTF-8">
+            <title>Аналитический экологический отчет</title>
+            <style>
+                body { font-family: 'Segoe UI', Arial, sans-serif; margin: 40px; background-color: #f4f7f6; color: #333; }
+                .container { max-width: 1100px; margin: auto; background: white; padding: 30px; border-radius: 8px; box-shadow: 0 4px 15px rgba(0,0,0,0.05); }
+                h1 { color: #1a4a6e; border-bottom: 3px solid #1a4a6e; padding-bottom: 10px; text-align: center; }
+                h2 { color: #2c3e50; margin-top: 40px; border-left: 5px solid #3498db; padding-left: 15px; }
+                .graph-box { text-align: center; margin: 20px 0; padding: 15px; background: #fafafa; border: 1px solid #eef2f3; border-radius: 6px; }
+                img { max-width: 100%; height: auto; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+                .footer { margin-top: 50px; text-align: center; font-size: 12px; color: #7f8c8d; border-top: 1px solid #e0e0e0; padding-top: 15px; }
+            </style>
+        </head>
+        <body>
+            <div class="container">
+                <h1>АНАЛИТИЧЕСКИЙ ОТЧЕТ ЭКОЛОГИЧЕСКОГО МОНИТОРИНГА ГОРОДОВ РФ</h1>
+                <p><i>Сгенерировано автоматически объектно-ориентированным программным комплексом. Данные верифицированы.</i></p>
+        """
+
+        # Динамически итерируемся по собранным визуализациям и внедряем их в тело документа
+        for title, b64_img in self.__collected_visualizations:
+            html_content += f"""
+                <h2>Секция: {title}</h2>
+                <div class="graph-box">
+                    <img src="data:image/png;base64,{b64_img}" alt="{title}">
+                </div>
+            """
+
+        # Добавляем закрывающие теги
+        html_content += """
+                <div class="footer">
+                    &copy; 2026 Программный модуль DataPreparerRussiaEnv & DataVisualizer Subsystem. Все права защищены.
+                </div>
+            </div>
+        </body>
+        </html>
+        """
+
+        # Запись готового монолитного HTML-файла на локальный диск
+        try:
+            dir_name = os.path.dirname(self.__report_path)
+            if dir_name and not os.path.exists(dir_name):
+                os.makedirs(dir_name, exist_ok=True)
+                
+            with open(self.__report_path, "w", encoding="utf-8") as file:
+                file.write(html_content)
+                
+            print(f"Аналитический отчет успешно скомпилирован!")
+            print(f"Файл сохранен по пути: '{self.__report_path}'")
+        except Exception as e:
+            print(f"Ошибка при физической записи отчета на диск: {str(e)}")
+
+    
+if __name__ == "__main__":
+    try:
+        sys_config = Config()
+        #1. DataLoader()
+        loader = DataLoader()
+
+        # Пути к файлам
+        loader.load_all(
+            meteo_path=sys_config.get_meteo_path(),
+            seismic_path=sys_config.get_seismic_path(),
+            air_quality_path=sys_config.get_air_path()
+        )
+
+        #meteo_raw = loader.raw_data['meteo']
+        #seismic_raw = loader.raw_data['seismic']
+        #air_raw = loader.raw_data['air_quality_aqi']
+
+        #2. DataCleaner()
+        cleaner = DataCleaner()
+
+        columns = ['station_id', 'sensor_status']
+    
+        #leaned_meteo_data = cleaner.clean(meteo_raw)
+        #cleaned_seismic_data = cleaner.clean(seismic_raw, columns_to_drop=columns)
+        #cleaned_air_data = cleaner.clean(air_raw) 
+        cleaned_meteo_data = cleaner.clean(loader.raw_data['meteo'])
+        cleaned_seismic_data = cleaner.clean(loader.raw_data['seismic'], columns_to_drop=columns)
+        cleaned_air_data = cleaner.clean(loader.raw_data['air_quality_aqi'])
+
+        #3. DataAggregator()
+        aggregator = DataAggregator()
+
+        aggregated_meteo = aggregator.meteo(cleaned_meteo_data)
+        aggregated_seismic = aggregator.seismic(cleaned_seismic_data)
+        aggregated_air = aggregator.air_quality(cleaned_air_data)
+
+        #4. FeatureEngineer()
+        engineer = FeatureEngineer()
+
+        engineer_meteo = engineer.create_all(aggregated_meteo)
+        engineer_seismic = engineer.create_all(aggregated_seismic)
+        engineer_air = engineer.create_all(aggregated_air)
+
+        merger = DataMerger()
+        final_dataset = merger.merge(meteo_df=engineer_meteo, seismic_df=engineer_seismic, air_df=engineer_air)
+        is_valid = merger.validate(final_dataset)
+
+        if is_valid:
+            exporter = DataExporter()
+            exporter.save_csv(final_dataset, path=sys_config.get_output_dataset_path())
+
+            report = ReportGenerator(output_report_path=sys_config.get_report_path())
+
+            dist_vis = DistributionVisualizer(
+                data=final_dataset,
+                    title=sys_config.get_default_title(),
+                    figsize=sys_config.get_default_figsize(),
+                    style=sys_config.get_default_style(),
+                    palette=sys_config.get_default_palette(),
+                    output_path=sys_config.get_plots_dir()        
+            )
+
+            report.add_visualizer(dist_vis, "Анализ распределения мелкодисперсных частиц PM2.5")
+
+            # Вызываем специфичные методы рисования. 
+            # Каждый метод генерирует и возвращает объект Figure в соответствии со схемой.
+            fig1 = dist_vis.histogram(column="avg_temp_c", bins=25, kde=True)
+            fig2 = dist_vis.boxplot(column="avg_pm25")
+            fig3 = dist_vis.countplot(column="climate_zone")
+            fig4 = dist_vis.countplot(column="aqi_category")
+            # Вызов полиморфного абстрактного метода plot() по умолчанию (для avg_pm25)
+            fig_default = dist_vis.plot()
+            # Сохраняем сгенерированные фигуры на диск.
+            # Метод save() унаследован из абстрактного класса DataVisualizer и содержит проверку папок.
+            # Мы можем сохранить любую фигуру, сделав её активной в matplotlib, или вызвав метод:
+            dist_vis.save(filename="temp_distribution.png", dpi=300)
+            # Выводим результат на экран (метод show() также унаследован от DataVisualizer)
+            dist_vis.show()
+
+            corr_vis = CorrelationVisualizer(
+                data=final_dataset,
+                title=sys_config.get_default_title(),
+                output_path=sys_config.get_plots_dir()
+            )
+
+            report.add_visualizer(corr_vis, "Интеркорреляция климатических и техногенных факторов")
+            # Строим базовый тепловой коврик корреляции
+            fig_heat = corr_vis.plot() # вызывает heatmap по умолчанию
+            corr_vis.save(filename="correlation_matrix.png")
+            # Диаграмма рассеяния с легендой НАИМЕНОВАНИЯ ГОРОДОВ
+            fig_scatter = corr_vis.scatter(x="avg_temp_c", y="avg_pm25", hue="city_name")
+            corr_vis.save(filename="temp_vs_pm25_cities.png")
+            # График линейной регрессии с трендом
+            fig_reg = corr_vis.corrplot(x="avg_wind_kmh", y="avg_pm10")
+            corr_vis.save(filename="wind_vs_pm10_trend.png")
+            # Построение многомерного pairplot для ключевых токсичных газов
+            fig_pair = corr_vis.pairplot(columns=["avg_no2", "avg_o3", "avg_co"], hue="aqi_category")
+            corr_vis.save(filename="gases_pairplot.png")
+
+            time_vis = TimeSeriesVisualizer(
+                data=final_dataset,
+                title="Временной экологический мониторинг",
+                figsize=(15, 8),
+                output_path="d:/plots/"
+            )
+            # Строим базовый линейный график по умолчанию
+            fig_time_default = time_vis.plot()
+            time_vis.save(filename="time_pm25_base.png")
+            # Сглаживание методом 14-дневного скользящего среднего
+            fig_roll = time_vis.rolling_plot(column="avg_pm10", window=14)
+            time_vis.save(filename="time_pm10_rolling.png")
+            # График автоматического обнаружения критических аномалий во времени (3 Сигмы)
+            fig_anom = time_vis.anomaly_plot(column="avg_co")
+            time_vis.save(filename="time_co_anomalies.png")
+            report.add_visualizer(time_vis, "Динамика и тренды изменения показателей среды во времени")
+
+            geo_vis = GeoVisualizer(
+                data=final_dataset,
+                title=sys_config.get_default_title(),
+                output_path=sys_config.get_plots_dir()
+            )
+            report.add_visualizer(geo_vis, "Региональное картографирование экологических рисков")
+            # Вызов метода plot() по умолчанию (хороплет концентрации PM2.5 по регионам России)
+            fig_geo_default = geo_vis.plot()
+            geo_vis.save(filename="geo_choropleth_pm25.png")
+            # Строим пузырьковую карту (размер пузырька - PM10, цвет - категория AQI)
+            fig_bubble = geo_vis.bubble_map(size_column="avg_pm10", color_column="aqi_category")
+            geo_vis.save(filename="geo_bubble_map.png")
+            # Двумерное распределение плотности газов в зависимости от климата
+            fig_spatial = geo_vis.spatial_plot(column="avg_no2")
+            geo_vis.save(filename="geo_spatial_density_no2.png")
+
+            report.compile()
+
+        else:
+            print("\nФайл не сохранен из-за качества данных")
+
+    except Exception as error:
+        print(f"\n[Критический сбой комплекса]: {error}")
+  
+  
